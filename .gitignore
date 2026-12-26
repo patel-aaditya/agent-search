@@ -1,0 +1,5 @@
+*.log
+.env
+.tavily/
+__pycache__/
+run-benchmark.sh
