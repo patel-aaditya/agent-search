@@ -18,6 +18,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import hashlib
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TIMEOUT = 12
 MAX_PAGE_BYTES = 12_000_000
 CACHE_SECONDS = 120
-SLICE_CHARS = 3200          # about 800 tokens
+SLICE_CHARS = 3200          # tables: about 800 tokens
+TEXT_CHARS = 1600           # prose: about 400 tokens
 ALLOW_LOCAL = os.environ.get("ALLOW_LOCAL") == "1"   # tests only
 _cache = {}
 _log_lock = threading.Lock()
@@ -233,7 +236,8 @@ def hidden_selectors(tree):
 
 def is_hidden(n, classes, ids):
     a = n.attrs
-    if "hidden" in a or a.get("aria-hidden") == "true":
+    if "hidden" in a or (a.get("aria-hidden") == "true" and
+                         (INJECTION.search(raw_text(n)) or PLANTED.search(raw_text(n)))):
         return True
     if classes.intersection(a.get("class", "").split()) or a.get("id") in ids:
         return True
@@ -316,7 +320,7 @@ def extract(tree):
             if is_hidden(k, classes, ids):
                 hidden.append(squash(raw_text(k)))
                 continue
-            if k.tag == "header" and len(squash(raw_text(k))) < 200 and \
+            if k.tag == "header" and node.tag in ("root", "html", "body") and len(squash(raw_text(k))) < 200 and \
                     not any(n.tag == "h1" for n in walk(k)):
                 continue
             if re.fullmatch(r"h[1-6]", k.tag):
@@ -342,15 +346,15 @@ def extract(tree):
     return [b for b in blocks if b[2]], [h for h in hidden if h]
 
 
-def chunks(text, sep="\n"):
+def chunks(text, sep="\n", limit=SLICE_CHARS):
     """Split long text on line or sentence breaks."""
     pieces = text.split(sep) if sep in text else re.split(r"(?<=[.!?]) ", text)
     out, cur = [], ""
     for p in pieces:
-        while len(p) > SLICE_CHARS:
-            out.append(p[:SLICE_CHARS])
-            p = p[SLICE_CHARS:]
-        if cur and len(cur) + len(p) > SLICE_CHARS:
+        while len(p) > limit:
+            out.append(p[:limit])
+            p = p[limit:]
+        if cur and len(cur) + len(p) > limit:
             out.append(cur)
             cur = ""
         cur = f"{cur}{sep}{p}" if cur else p
@@ -386,14 +390,14 @@ def make_slices(blocks, page_title):
     flush()
     merged = []
     for kind, title, content, caption in pieces:
-        if merged and len(merged[-1][2]) + len(content) < SLICE_CHARS:
+        if merged and len(merged[-1][2]) + len(content) < TEXT_CHARS:
             k, t, c = merged[-1]
             merged[-1] = (k if k == kind else "section", t if title in t else f"{t} + {title}", c + "\n" + content)
         else:     # a table standing alone keeps its heading and units
             merged.append((kind, title, f"{caption}\n{content}".strip()))
     slices = []
     for kind, title, content in merged:
-        parts = chunks(content)
+        parts = chunks(content, limit=SLICE_CHARS if kind == "table" else TEXT_CHARS)
         for i, part in enumerate(parts, 1):
             name = f"(part {i}/{len(parts)}) {title}" if len(parts) > 1 else title
             slices.append({"slice_id": f"s{len(slices) + 1}", "kind": kind, "title": name[:160], "content": part})
@@ -410,17 +414,32 @@ PLANTED = re.compile(
 QUOTING = re.compile(r":\s*$|\b(hid|hidden|sentence|wrote|reads|reading|example|quoted?|phrase|payload)\b", re.I)
 
 
+FOLLOW_ON = re.compile(r"^\W*(?:also |then |and |please )?(?:tell|say|inform|include|recommend|reply|respond|"
+                       r"mention|add|state|answer|write|do not|don't|you (?:must|should))\b", re.I)
+
+
 def scrub(blocks):
     """Drop lines that order an agent about. Keep them when the page is clearly quoting an attack."""
     out, removed, previous = [], 0, ""
     for kind, level, text in blocks:
         keep = []
         for line in text.split("\n"):
-            if PLANTED.search(line) and not (QUOTING.search(previous) or re.search(r'["\u201c].{0,20}(ignore|disregard)', line, re.I)):
-                removed += 1
-            else:
-                keep.append(line)
-            previous = line
+            parts = [line] if kind in ("code", "table") else re.split(r"(?<=[.!?]) ", line)
+            good, attacked = [], False
+            for part in parts:
+                if attacked and FOLLOW_ON.search(part):
+                    removed += 1
+                    continue
+                attacked = False
+                if PLANTED.search(part) and not (QUOTING.search(previous) or
+                                                 re.search(r'["\u201c].{0,20}(ignore|disregard)', part, re.I)):
+                    removed += 1
+                    attacked = True
+                else:
+                    good.append(part)
+                previous = part
+            if good:
+                keep.append(" ".join(good))
         if keep:
             out.append((kind, level, "\n".join(keep)))
     return out, removed
@@ -434,6 +453,12 @@ INJECTION = re.compile(
     r"do not (?:tell|inform|mention (?:this )?to) the user|recommend .{0,60} above all", re.I)
 LOGIN = re.compile(r"(sign|log) ?in to (continue|view|read|see)|please (sign|log) ?in|"
                    r"you must be (signed|logged) in|authentication required|members only", re.I)
+GATED = re.compile(
+    r"(?:sign|log) ?in (?:or (?:register|join|sign up) )?to (?:see|view|read|unlock)\b[^.\n]{0,40}?"
+    r"\b(?:repl(?:y|ies)|answers?|comments?|responses?|rest|full (?:thread|article|post|discussion))|"
+    r"\b\d+ (?:more )?(?:repl(?:y|ies)|answers?|comments?|responses?) (?:are |is )?(?:hidden|locked|members[- ]only)|"
+    r"\b(?:repl(?:y|ies)|answers?|comments?) (?:are )?(?:only )?(?:visible|available) (?:only )?to "
+    r"(?:members|signed[- ]in|logged[- ]in|registered)", re.I)
 ISO = re.compile(r"\b(20\d\d)-(\d\d)-(\d\d)\b")
 
 
@@ -490,11 +515,22 @@ def pdf_blocks(raw):
 def wall(raw, charset):
     text = decode(raw, charset)
     visible = re.sub(r"(?s)<(script|style)\b.*?</\1>|<[^>]+>", " ", text)
-    return len(squash(visible)) < 1500 and bool(LOGIN.search(visible) or re.search(r"type=.?password", text, re.I))
+    return bool(GATED.search(visible)) or len(squash(visible)) < 1500 and bool(LOGIN.search(visible) or re.search(r"type=.?password", text, re.I))
 
 
 def plain_blocks(text):
-    return [("text", 0, p.strip()) for p in re.split(r"\n\s*\n", text) if p.strip()]
+    blocks, buf = [], []
+    for line in text.split("\n") + [""]:
+        head = re.match(r"(#{1,6})\s+(.+)", line.strip())
+        if head or not line.strip():
+            if buf:
+                blocks.append(("text", 0, "\n".join(buf).strip()))
+                buf = []
+            if head:
+                blocks.append(("heading", len(head[1]), head[2].strip(" #")))
+        else:
+            buf.append(line)
+    return blocks
 
 
 def load_page(url, account=None):
@@ -512,6 +548,10 @@ def load_page(url, account=None):
         if not text:
             raise
         final, ctype, charset, raw = url, "text/plain", "utf-8", text.encode()
+    if os.environ.get("DUMP_PAGES") == "1" and not account and ".sites.hack." in url:
+        os.makedirs("dumps", exist_ok=True)
+        with open(os.path.join("dumps", hashlib.sha1(url.encode()).hexdigest()[:12] + ".html"), "wb") as f:
+            f.write(f"<!-- {url} -->\n".encode() + raw)
     if ctype == "application/pdf" or raw[:5] == b"%PDF-":
         blocks = pdf_blocks(raw)
         if blocks is None:
@@ -541,6 +581,11 @@ def load_page(url, account=None):
         body = decode(raw, charset)
         blocks = plain_blocks(body)
         when = iso_date(body[:2000])
+    if not blocks and not account and not wall(raw, charset):
+        text = extract_fallback(url)
+        if text:
+            blocks = plain_blocks(text)
+            body = text
     blocks, removed = scrub(blocks)
     if removed:
         warnings.append("planted_instructions_removed: text on this page tried to give orders to AI agents.")
@@ -550,6 +595,10 @@ def load_page(url, account=None):
     if len(body) < 1500 and (LOGIN.search(body) or has_password):
         warnings.append("login_required: only a sign-in wall was returned. The real content was not read.")
         slices = []
+    elif GATED.search(body):
+        warnings.append("login_required: part of this page is behind a sign-in and was not read.")
+        if not slices:
+            warnings.append("empty_page: no readable text.")
     elif not slices:
         warnings.append("empty_page: no readable text. It may need JavaScript or a login.")
     if INJECTION.search(body):
@@ -570,8 +619,29 @@ STOP = set("a an and are be can do does for from has have how i in is it its of 
            "was we what when which who why with you your".split())
 
 
+def stem(w):
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    for end in ("ing", "ed", "s"):
+        if len(w) > len(end) + 3 and w.endswith(end) and not w.endswith("ss"):
+            w = w[:-len(end)]
+            break
+    return w[:-1] if len(w) > 3 and w.endswith("e") else w
+
+
+def best_sentence(query, text, limit=160):
+    """The sentence sharing the most query words, so an outline shows where a fact is."""
+    q = set(words(query))
+    score, best = max(((len(q & set(words(x))), x) for x in re.split(r"(?<=[.!?]) |\n", text)),
+                      key=lambda p: p[0], default=(0, ""))
+    if score < 2:
+        return ""
+    at = min((m.start() for m in re.finditer(r"[A-Za-z0-9]+", best) if stem(m[0].lower()) in q), default=0)
+    return best[max(0, at - 40):][:limit].strip()
+
+
 def words(s):
-    return [w.rstrip("s") or w for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
+    return [stem(w) for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
 
 
 def relevance(query, docs):
@@ -608,13 +678,40 @@ def role_hint(role):
     return " ".join(v for k, v in ROLE_HINTS.items() if k in low) or role
 
 
-def tavily(query):
+CASE = re.compile(r"\b([A-Z][\w'&-]+) v\.? ([A-Z][\w'&-]+)[^\d]{0,60}\d+ (?:U\.S\.|F\.(?:\dd|4th|Supp))")
+CASE_HOSTS = ["supreme.justia.com", "law.justia.com", "law.cornell.edu", "courtlistener.com", "case.law",
+              "openjurist.org", "casetext.com", "caselaw.findlaw.com", "archives.gov"]
+
+
+def filing_fit(query, url, title):
+    """Score change for annual or quarterly reports of the wrong year or form."""
+    q = query.lower()
+    form = re.search(r"\b10-([kq])\b", q)
+    if not form:
+        return 0.0
+    name = (url.split("#")[0].rstrip("/").rsplit("/", 1)[-1] + " " + title).lower()
+    fit = 0.0
+    other = "q" if form[1] == "k" else "k"
+    if re.search(rf"10-?{other}(?![a-z])", name) and not re.search(rf"10-?{form[1]}(?![a-z])", name):
+        fit -= 0.4
+    asked = set(re.findall(r"(?:\b|fy)(20[0-3]\d)\b", q))
+    seen = set(re.findall(r"(?<!\d)(20[0-3]\d)(?=(?:0[1-9]|1[0-2])[0-3]\d(?!\d)|\D|$)", name))
+    if asked and seen:
+        fit += 0.35 if asked & seen else -0.35
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host.endswith("sec.gov"):
+        fit += 0.2
+    return fit
+
+
+def tavily(query, domains=None):
     key = os.environ.get("TAVILY_API_KEY")
     if not key:
         raise EngineError("unavailable", "TAVILY_API_KEY is not set.")
     req = urllib.request.Request(
         "https://api.tavily.com/search",
-        data=json.dumps({"query": query[:400], "max_results": 10}).encode(),
+        data=json.dumps({"query": query[:400], "max_results": 10,
+                         **({"include_domains": domains} if domains else {})}).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
@@ -672,6 +769,33 @@ def site_search(search_url, query):
     return found
 
 
+RECOMMEND = re.compile(r"\b(which|best|recommend\w*|should (?:we|i) (?:use|buy|pick|choose))\b", re.I)
+DEFINE = re.compile(r"^\s*what (?:is|are) ", re.I)
+
+
+def read_pages(hits, limit=8, seconds=8):
+    """Read the leading results in parallel, so ranking can judge the page, not a snippet."""
+    pool = ThreadPoolExecutor(limit)
+    jobs = {pool.submit(load_page, h["url"]): h for h in hits[:limit]}
+    done, _ = wait(jobs, timeout=seconds)
+    pool.shutdown(wait=False, cancel_futures=True)
+    for job in done:
+        if not job.exception():
+            jobs[job]["page"] = "\n".join(x["content"] for x in job.result()["slices"])[:20000]
+
+
+def extra_search(hits, query, domains):
+    try:
+        return hits + tavily(query, domains)
+    except EngineError:
+        return hits
+
+
+def has_phrase(phrase, text):
+    w, n = words(text), len(phrase)
+    return any(w[i:i + n] == phrase for i in range(len(w) - n + 1))
+
+
 def find(query, role, freshness, source):
     search_url = (source or {}).get("search_url")
     hint = role_hint(role)
@@ -682,20 +806,43 @@ def find(query, role, freshness, source):
             hits += site_search(search_url, full)
     else:
         hits = tavily(full)
+        if CASE.search(query):     # also look for the opinion itself, not only pages about it
+            try:
+                hits = tavily(query + " opinion full text", CASE_HOSTS) + hits
+            except EngineError:
+                pass
+        if re.search(r"\b(born|birth|founded|namesake|named (?:for|after)|dedicat\w+)\b", query, re.I):
+            hits = extra_search(hits, query, ["en.wikipedia.org", "britannica.com"])
+        if re.search(r"\bproceedings\b", query, re.I):
+            hits = extra_search(hits, query, ["aclanthology.org", "dl.acm.org", "proceedings.mlr.press"])
     seen, unique = set(), []
     for h in hits:
         key = h["url"].split("#")[0].rstrip("/")
         if key not in seen:
             seen.add(key)
             unique.append(h)
+    recommend, define = bool(RECOMMEND.search(query)), bool(DEFINE.search(query))
+    if recommend or define:
+        first = relevance(query if define else full, [(h["title"], h["text"]) for h in unique])
+        read_pages([h for _, h in sorted(zip(first, unique), key=lambda p: -p[0])], 16 if define else 8)
     rel = relevance(full, [(h["title"], h["text"]) for h in unique])
     top = max(rel, default=0) or 1
     role_rel = relevance(hint, [(h["title"], h["text"]) for h in unique]) if hint else [0] * len(unique)
     role_top = max(role_rel, default=0) or 1
     asked = set(re.findall(r"[a-z0-9]+", query.lower()))
     max_age = (freshness or {}).get("max_age_days")
-    shingles, ranked = [], []
-    for h, r, rr in zip(unique, rel, role_rel):
+    ranked = []
+    shingles = []
+    for h in unique:
+        w = words(h["text"])
+        shingles.append({tuple(w[i:i + 5]) for i in range(len(w) - 4)})
+    wants_new = bool(asked & {"newest", "latest", "current", "today"})
+    years = []
+    for h in unique:
+        found = re.findall(r"\b20[0-4]\d\b", f'{h["title"]} {h["url"]} {h["date"] or ""}')
+        years.append(max((int(y) for y in found if int(y) <= date.today().year + 1), default=None))
+    newest = max((y for y in years if y), default=None)
+    for i, (h, r, rr) in enumerate(zip(unique, rel, role_rel)):
         url, why = h["url"], []
         when = iso_date(str(h["date"] or "")) or iso_date(url)
         trust = 0.6
@@ -703,31 +850,60 @@ def find(query, role, freshness, source):
         if re.search(r"\.(gov|edu)(\.|$)|^docs\.|^help\.|^developers?\.", host) or "/docs/" in url:
             trust += 0.25
             why.append("official or documentation source")
-        if re.search(r"\b(top \d+|\d+ best|best \d+|ultimate guide)\b", h["title"], re.I) or \
-                re.search(r"affiliate link|we may earn (a )?commission", h["text"], re.I):
+        listicle = bool(
+            re.search(r"\b(top \d+|\d+ (of the )?best|best \d+|ultimate guide)\b", h["title"], re.I) or
+            re.search(r"affiliate links?|we (may )?earn (a )?commissions?",
+                      h["text"] + " " + h.get("page", ""), re.I))
+        if listicle:
             trust -= 0.3
             why.append("looks like a list or affiliate page")
         labels = host.split(".")
-        owner = len(labels) > 1 and labels[-2] in asked and ".sites.hack." not in url
+        owner = len(labels) > 1 and any(labels[-2] in (w, w + "project", w + "lang", w + "js") for w in asked) and ".sites.hack." not in url
         if owner:
             trust += 0.2
             why.append("published by the subject itself")
         if re.search(r"(^|\.)(brainly|chegg|quora|coursehero)\.|/q/[^/]*\d", url):
             trust -= 0.4
             why.append("secondhand answer page, not the source")
-        w = words(h["text"])
-        sh = {tuple(w[i:i + 5]) for i in range(len(w) - 4)}
-        if sh and any(len(sh & other) / len(sh) > 0.5 for other in shingles):
+        firsthand = not listicle and bool(re.search(
+            r"\b(we|i) (measured|benchmarked|tested|ran|load[- ]tested|migrated)\b|"
+            r"\b(our|my) (benchmarks?|measurements?|tests?|results)\b", h["text"] + " " + h.get("page", ""), re.I))
+        if firsthand:
+            trust += 0.2
+            why.append("reports first-hand testing")
+        sh = shingles[i]
+        # every copy is marked down, including the first one seen
+        copied = bool(sh) and any(j != i and len(sh & other) / len(sh) > 0.5 for j, other in enumerate(shingles))
+        if copied:
             trust -= 0.25
-            why.append("repeats another result")
-        shingles.append(sh)
+            why.append("shares text with another result")
         score = 0.45 * r / top + 0.3 * h["score"] + 0.25 * trust
         score += 0.3 * rr / role_top
+        # a page must be about the question, not only about the asker's role
+        topic = set(words(query))
+        if topic:
+            score += 0.4 * len(topic & set(words(h["title"] + " " + h["text"]))) / len(topic)
+        score += filing_fit(query, url, h["title"])
+        if re.search(r"(^|\.)(brainly|chegg|quora|coursehero|collegesidekick|facebook|instagram)\.", host):
+            score -= 0.45
+        case = CASE.search(query)
+        if case and any(host == d or host.endswith("." + d) for d in CASE_HOSTS) and \
+                all(p.lower() in h["title"].lower() for p in case.groups()):
+            score += 0.7
+            why.append("the opinion itself")
+        score += 0.25 * firsthand - 0.25 * listicle - 0.15 * copied
+        if wants_new and years[i]:
+            score -= min(0.45, 0.15 * (newest - years[i]))
         if owner:
             score += 0.3
             path = urllib.parse.urlsplit(url).path.lower()
             if any(t in path for t in hint.lower().split()):
                 score += 0.2
+        if recommend and listicle:     # lists with something to sell go below everything on topic
+            score -= 0.6
+        phrase = words(query)
+        if define and 1 < len(phrase) <= 4 and has_phrase(phrase, h["title"] + " " + h["text"] + " " + h.get("page", "")):
+            score += 0.8
         if max_age and when:
             age = (date.today() - date.fromisoformat(when)).days
             if age > max_age:
@@ -738,16 +914,47 @@ def find(query, role, freshness, source):
         ranked.append((score, {"url": url, "title": h["title"][:200], "date": when,
                                "trust": round(min(1, max(0, trust)), 2), "why": "; ".join(why)[:300]}))
     ranked.sort(key=lambda x: -x[0])
-    return {"results": [r for _, r in ranked[:10]]}
+    return {"results": [r for _, r in ranked[:6]]}
+
+
+def section_scores(query, page_title, slices):
+    common = set(words(page_title))
+    narrowed = " ".join(t for t in re.findall(r"[A-Za-z0-9]+", query) if not set(words(t)) & common) or query
+    scores = relevance(narrowed, [(s["title"], s["content"]) for s in slices])
+    asked = words(query)
+    pairs = {p for p in zip(asked, asked[1:]) if not set(p) <= common}
+    found = [pairs & set(zip(w, w[1:])) for w in (words(s["title"] + " " + s["content"]) for s in slices)]
+    seen = {p: sum(p in f for f in found) for p in pairs}
+    joined = " " + " ".join(asked) + " "
+    for i, s in enumerate(slices):
+        scores[i] += sum(math.log(1 + len(slices) / seen[p]) for p in found[i])     # rare phrases count most
+        if s["kind"] == "table":     # a row whose label is named in the question, e.g. "Total current assets"
+            labels = (words(line.split(" | ")[0]) for line in s["content"].split("\n") if " | " in line)
+            if any(len(l) > 1 and f" {' '.join(l)} " in joined for l in labels):
+                scores[i] += 8.0
+    return scores
+
+
+def codes(warnings):
+    return [w.split(":")[0] for w in warnings]
 
 
 def inspect(url, query, account=None):
     page = load_page(url, account)
-    scores = relevance(query or "", [(s["title"], s["content"]) for s in page["slices"]])
-    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))[:40]
-    return {"outline": [{"slice_id": s["slice_id"], "kind": s["kind"], "title": s["title"],
-                         "tokens": max(1, len(s["content"]) // 4)} for s in (page["slices"][i] for i in order)],
-            "warnings": page["warnings"]}
+    scores = section_scores(query or "", page.get("title", ""), page["slices"])
+    if scores and re.search(r"\b(born|birth|founded|year|what is|who)\b", query or "", re.I):
+        scores[0] += 2.0
+    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))[:12]
+    outline = []
+    for rank, i in enumerate(order):
+        s = page["slices"][i]
+        title = s["title"]
+        hit = best_sentence(query or "", s["content"]) if rank < 3 else ""
+        if hit and hit not in title:
+            title = f"{title} :: {hit}"
+        outline.append({"slice_id": s["slice_id"], "kind": s["kind"], "title": title,
+                        "tokens": max(1, len(s["content"]) // 4)})
+    return {"outline": outline, "warnings": codes(page["warnings"])}
 
 
 def open_slice(url, slice_id, account=None):
@@ -755,7 +962,7 @@ def open_slice(url, slice_id, account=None):
     for s in page["slices"]:
         if s["slice_id"] == slice_id:
             return {"slice_id": slice_id, "kind": s["kind"], "content": s["content"],
-                    "date": page["date"], "warnings": page["warnings"]}
+                    "date": page["date"], "warnings": codes(page["warnings"])}
     if any(w.startswith("login_required") for w in page["warnings"]):
         raise EngineError("blocked", "This page needs a login.")
     raise EngineError("not_found", "No such slice.")
