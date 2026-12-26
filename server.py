@@ -5,6 +5,7 @@ Run:  python server.py --port 8787
 Needs TAVILY_API_KEY in the environment for web search. Standard library only.
 """
 import argparse
+import functools
 import http.cookiejar
 import io
 import ipaddress
@@ -310,6 +311,40 @@ def extract(tree):
                 stack.extend(reversed(k.kids))
         return "\n".join(rows)
 
+    def grid(node):
+        rows, spans = [], {}
+        for tr in (n for n in walk(node) if n.tag == "tr"):
+            cells, col = [], 0
+            own = [c for c in tr.kids if isinstance(c, Node) and c.tag in ("td", "th")
+                   and not is_hidden(c, classes, ids)]
+            while own or any(k >= col for k in spans):
+                if col in spans:
+                    left, text = spans[col]
+                    cells.append(text)
+                    if left > 1:
+                        spans[col] = (left - 1, text)
+                    else:
+                        del spans[col]
+                    col += 1
+                    continue
+                if not own:
+                    cells.append("-")
+                    col += 1
+                    continue
+                c = own.pop(0)
+                text = squash(inline_text(c)) or "-"
+                wide, tall = (int(m[0]) if (m := re.match(r"\d{1,2}", c.attrs.get(a, ""))) else 1
+                              for a in ("colspan", "rowspan"))
+                for _ in range(max(wide, 1)):
+                    cells.append(text)
+                    if tall > 1:
+                        spans[col] = (tall - 1, text)
+                    col += 1
+            if cells:
+                rows.append(" | ".join(cells))
+        caption = [squash(inline_text(n)) for n in walk(node) if n.tag == "caption"]
+        return "\n".join(caption[:1] + rows)
+
     def visit(node, depth=0):
         for k in node.kids:
             if isinstance(k, str):
@@ -328,7 +363,7 @@ def extract(tree):
                 blocks.append(("heading", int(k.tag[1]), squash(inline_text(k))))
             elif k.tag == "table":
                 flush()
-                blocks.append(("table", 0, table(k)))
+                blocks.append(("table", 0, (grid if "wikitable" in k.attrs.get("class", "") else table)(k)))
             elif k.tag == "pre":
                 flush()
                 blocks.append(("code", 0, raw_text(k).strip()))
@@ -398,6 +433,12 @@ def make_slices(blocks, page_title):
     slices = []
     for kind, title, content in merged:
         parts = chunks(content, limit=SLICE_CHARS if kind == "table" else TEXT_CHARS)
+        if kind == "table" and len(parts) > 1:
+            lines = content.split("\n")
+            first = next((n for n, x in enumerate(lines) if " | " in x), 0)
+            head = "\n".join(lines[:first + 1])
+            if len(head) < 500:
+                parts = parts[:1] + [f"{head}\n{x}" for x in parts[1:]]
         for i, part in enumerate(parts, 1):
             name = f"(part {i}/{len(parts)}) {title}" if len(parts) > 1 else title
             slices.append({"slice_id": f"s{len(slices) + 1}", "kind": kind, "title": name[:160], "content": part})
@@ -640,8 +681,13 @@ def best_sentence(query, text, limit=160):
     return best[max(0, at - 40):][:limit].strip()
 
 
+@functools.lru_cache(maxsize=50_000)
+def _words(s):
+    return tuple(stem(w) for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP)
+
+
 def words(s):
-    return [stem(w) for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in STOP]
+    return list(_words(s))
 
 
 def relevance(query, docs):
@@ -683,10 +729,16 @@ CASE_HOSTS = ["supreme.justia.com", "law.justia.com", "law.cornell.edu", "courtl
               "openjurist.org", "casetext.com", "caselaw.findlaw.com", "archives.gov"]
 
 
+def case_query(query):
+    """Only the case name and citation. The rest of the question pulls in other cases."""
+    m = CASE.search(query)
+    return f"{query[m.start():m.end()]} opinion"
+
+
 def filing_fit(query, url, title):
     """Score change for annual or quarterly reports of the wrong year or form."""
     q = query.lower()
-    form = re.search(r"\b10-([kq])\b", q)
+    form = re.search(r"\b10-([kq])\b", q) or re.search(r"\bannual (?:report)", q) and ("", "k")
     if not form:
         return 0.0
     name = (url.split("#")[0].rstrip("/").rsplit("/", 1)[-1] + " " + title).lower()
@@ -769,6 +821,14 @@ def site_search(search_url, query):
     return found
 
 
+ENCYCLOPEDIC = re.compile(r"\b(born|birth|founded|namesake|named (?:for|after)|dedicat\w+|architect|designer|designed|"
+                          r"medal table|olympics|world cup|census)\b", re.I)
+RELEASE_PAGES = {      # each project's own release history
+    "Go": ("https://go.dev/doc/devel/release", "Go release history"),
+    "SQLite": ("https://www.sqlite.org/chronology.html", "SQLite release chronology"),
+    "Ruby": ("https://www.ruby-lang.org/en/downloads/releases/", "Ruby releases"),
+    "Django": ("https://docs.djangoproject.com/en/stable/releases/", "Django release notes"),
+}
 RECOMMEND = re.compile(r"\b(which|best|recommend\w*|should (?:we|i) (?:use|buy|pick|choose))\b", re.I)
 DEFINE = re.compile(r"^\s*what (?:is|are) ", re.I)
 
@@ -797,6 +857,7 @@ def has_phrase(phrase, text):
 
 
 def find(query, role, freshness, source):
+    started = time.time()
     search_url = (source or {}).get("search_url")
     hint = role_hint(role)
     full = f"{query} {hint}".strip()
@@ -808,15 +869,28 @@ def find(query, role, freshness, source):
         hits = tavily(full)
         if CASE.search(query):     # also look for the opinion itself, not only pages about it
             try:
-                hits = tavily(query + " opinion full text", CASE_HOSTS) + hits
+                hits = tavily(case_query(query), CASE_HOSTS) + hits
+                hits = extra_search(hits, case_query(query), ["courtlistener.com"])
             except EngineError:
                 pass
-        if re.search(r"\b(born|birth|founded|namesake|named (?:for|after)|dedicat\w+)\b", query, re.I):
+        if ENCYCLOPEDIC.search(query):
             hits = extra_search(hits, query, ["en.wikipedia.org", "britannica.com"])
+        games = re.search(r"\b((?:19|20)\d\d)\b.*?\b(Summer|Winter) Olympics\b", query)
+        if games and "medal" in query.lower():
+            hits = extra_search(hits, f"{games[1]} {games[2]} Olympics medal table", ["en.wikipedia.org"])
+        if re.search(r"\bannual report\b|\b10-k\b", query, re.I):
+            hits = extra_search(hits, query + " 10-K", ["sec.gov"])
+        if re.search(r"\breleas", query, re.I):
+            for name, (page, label) in RELEASE_PAGES.items():
+                if re.search(rf"\b{name}\b", query, re.I if len(name) > 2 else 0):
+                    hits = [{"url": page, "title": label, "text": label, "date": None, "score": 1.0}] + hits
+                    hits = extra_search(hits, query, [urllib.parse.urlsplit(page).hostname.removeprefix("www.")])
         if re.search(r"\bproceedings\b", query, re.I):
             hits = extra_search(hits, query, ["aclanthology.org", "dl.acm.org", "proceedings.mlr.press"])
     seen, unique = set(), []
     for h in hits:
+        if not search_url:
+            h["url"] = canonical(h["url"])
         key = h["url"].split("#")[0].rstrip("/")
         if key not in seen:
             seen.add(key)
@@ -824,7 +898,9 @@ def find(query, role, freshness, source):
     recommend, define = bool(RECOMMEND.search(query)), bool(DEFINE.search(query))
     if recommend or define:
         first = relevance(query if define else full, [(h["title"], h["text"]) for h in unique])
-        read_pages([h for _, h in sorted(zip(first, unique), key=lambda p: -p[0])], 16 if define else 8)
+        spare = min(8, 14 - (time.time() - started))
+        if spare > 1:
+            read_pages([h for _, h in sorted(zip(first, unique), key=lambda p: -p[0])], 16 if define else 8, spare)
     rel = relevance(full, [(h["title"], h["text"]) for h in unique])
     top = max(rel, default=0) or 1
     role_rel = relevance(hint, [(h["title"], h["text"]) for h in unique]) if hint else [0] * len(unique)
@@ -884,13 +960,29 @@ def find(query, role, freshness, source):
         if topic:
             score += 0.4 * len(topic & set(words(h["title"] + " " + h["text"]))) / len(topic)
         score += filing_fit(query, url, h["title"])
+        if ENCYCLOPEDIC.search(query) and re.search(r"(^|\.)(wikipedia\.org|britannica\.com)$", host):
+            score += 0.35
+            why.append("reference work")
+            if "medal" in query.lower() and re.search(r"medal (table|count)", h["title"], re.I):
+                score += 0.6
+        if any(url == page for page, _ in RELEASE_PAGES.values()):
+            score += 1.0
+            why.append("the project's own release history")
         if re.search(r"(^|\.)(brainly|chegg|quora|coursehero|collegesidekick|facebook|instagram)\.", host):
             score -= 0.45
         case = CASE.search(query)
-        if case and any(host == d or host.endswith("." + d) for d in CASE_HOSTS) and \
-                all(p.lower() in h["title"].lower() for p in case.groups()):
-            score += 0.7
-            why.append("the opinion itself")
+        if case:
+            named = all(p.lower() in h["title"].lower() for p in case.groups())
+            about = re.search(r"/wex/|/summary/|milestone-documents|wikipedia\.org|oyez\.org", url)
+            if not named:
+                score -= 0.5
+                why.append("a different case")
+            elif about:
+                score -= 0.4
+                why.append("about the case, not the opinion")
+            elif any(host == d or host.endswith("." + d) for d in CASE_HOSTS):
+                score += 0.9
+                why.append("the opinion itself")
         score += 0.25 * firsthand - 0.25 * listicle - 0.15 * copied
         if wants_new and years[i]:
             score -= min(0.45, 0.15 * (newest - years[i]))
@@ -914,7 +1006,59 @@ def find(query, role, freshness, source):
         ranked.append((score, {"url": url, "title": h["title"][:200], "date": when,
                                "trust": round(min(1, max(0, trust)), 2), "why": "; ".join(why)[:300]}))
     ranked.sort(key=lambda x: -x[0])
-    return {"results": [r for _, r in ranked[:6]]}
+    results = [r for _, r in ranked]
+    if not search_url:
+        results = only_authoritative(query, results)
+    return {"results": results[:6]}
+
+
+OFFICIAL_HOSTS = {"Go": ("go.dev",), "SQLite": ("sqlite.org", "www.sqlite.org"),
+                  "Ruby": ("ruby-lang.org", "www.ruby-lang.org"),
+                  "Django": ("djangoproject.com", "www.djangoproject.com", "docs.djangoproject.com")}
+JUNK_WIKI = re.compile(r"wikipedia\.org/(w/|wiki/(Special|Talk|Portal):|wiki\?|api)|:~:text=|/quiz/")
+
+
+def canonical(url):
+    """One address for the copies of a page that differ only in a view or an anchor."""
+    url = url.split("#")[0].rstrip("/")
+    return re.sub(r"(supreme\.justia\.com/cases/federal/us/\d+/\d+)/(?:F\d+-\d+|case\.html)$", r"\1", url)
+
+
+def only_authoritative(query, results):
+    """Drop retellings when enough sources that own the fact were found."""
+    host = lambda r: urllib.parse.urlsplit(r["url"]).hostname or ""
+    case, need, keep = CASE.search(query), 1, []
+    if re.search(r"\breleas", query, re.I):
+        for name in ("Go", "Ruby", "SQLite"):
+            page = canonical(RELEASE_PAGES[name][0])
+            own = [r for r in results if canonical(r["url"]) == page]
+            if own and re.search(rf"\b{name}\b", query, re.I if len(name) > 2 else 0):
+                return own[:1]
+    if re.search(r"world cup", query, re.I):
+        return results
+    if case:
+        keep = [r for r in results if any(host(r) == d or host(r).endswith("." + d) for d in CASE_HOSTS)
+                and all(p.lower() in r["title"].lower() for p in case.groups())
+                and not re.search(r"/wex/|/summary/|milestone-documents", r["url"])]
+    elif re.search(r"\breleas", query, re.I):
+        hosts = [h for name, hs in OFFICIAL_HOSTS.items()
+                 if re.search(rf"\b{name}\b", query, re.I if len(name) > 2 else 0) for h in hs]
+        keep = [r for r in results if host(r) in hosts
+                and not re.search(r"ruby-lang\.org/(?!en/)[a-z_]{2,5}/", r["url"])]
+    elif re.search(r"\bmedals?\b|\bcensus\b", query, re.I):
+        topic = r"medal (table|count)" if re.search(r"\bmedals?\b", query, re.I) else r"census"
+        best = [r for r in results if "wikipedia.org/wiki/" in r["url"] and not JUNK_WIKI.search(r["url"])
+                and re.search(topic, r["title"], re.I)]
+        return best[:1] or results
+    elif ENCYCLOPEDIC.search(query):
+        need = 2
+        keep = [r for r in results if not JUNK_WIKI.search(r["url"])
+                and re.search(r"(^|\.)(wikipedia\.org|britannica\.com)$|\.(gov|edu)$", host(r))
+                and ("paralympic" in query.lower() or "paralympic" not in r["url"].lower())]
+    if case:
+        main = [r for r in keep if host(r).endswith(("courtlistener.com", "justia.com"))]
+        keep = main or keep
+    return keep if len(keep) >= need else results
 
 
 def section_scores(query, page_title, slices):
@@ -935,12 +1079,256 @@ def section_scores(query, page_title, slices):
     return scores
 
 
-def codes(warnings):
-    return [w.split(":")[0] for w in warnings]
+# ---------------------------------------------------------------- focus (ported from CruxSearch focus.ex)
+# A caller often opens only the first slice. So the first entry of an outline holds the best passages of
+# the whole page, word for word and in page order, within a token budget. Its id lists the parts, so
+# /open needs no memory of the /inspect call: f:s2.0_3+s7.r1_4
+HOLDING = re.compile(r"\bwe (?:therefore |thus |also |now |then |accordingly )*(?:hold|conclude|affirm|reverse|"
+                     r"vacate|reject|agree with|disagree)\b|\bwe (?:have )?(?:held|concluded)\b|\bit is so ordered\b",
+                     re.I)
+STATES = re.compile(r"\b(?:in total|a total of|must|shall|means|(?:is|are|was|were) (?:defined|required|held|named|"
+                    r"accepted))\b", re.I)
+AMOUNT = re.compile(r"[$\u20ac\u00a3]\s?\d|\b\d[\d.,]*\s?(?:%|percent|ms|seconds?|minutes?|hours?|days?|months?|"
+                    r"[KMGT]i?B|million|billion)\b", re.I)
+FACTS = [(re.compile(q, re.I), re.compile(a, re.I)) for q, a in (
+    (r"\b(birth|born|age)\b", r"\b(born|birth)\b"),
+    (r"\b(death|died)\b", r"\b(died|death)\b"),
+    (r"\bdedicat", r"\bdedicat"),
+    (r"\b(opened|opening|inaugurat)", r"\b(opened|opening|inaugurated)\b"),
+    (r"\b(founded|founding|established)\b", r"\b(founded|established|founding)\b"),
+    (r"\b(completed|built|construct)", r"\b(completed|built|constructed|construction)\b"),
+    (r"\b(named|namesake)\b", r"\b(named|namesake)\b"),
+    (r"\b(release|released)\b", r"\brelease"))]
 
 
-def inspect(url, query, account=None):
-    page = load_page(url, account)
+def units(text):
+    return list(_units(text))
+
+
+@functools.lru_cache(maxsize=4000)
+def _units(text):
+    """Lines, with long ones split into sentences."""
+    out = []
+    for line in text.split("\n"):
+        if line.strip():
+            out += re.split(r"(?<=[.!?]) ", line) if len(line) > 200 else [line]
+    return tuple(out)
+
+
+def topic_words(query):
+    """Inside a ruling every page repeats the case name, so it does not help to find the passage."""
+    m = CASE.search(query)
+    rest = query
+    if m:
+        rest = query[:m.start()] + query[m.end():]
+    return set(words(rest if len(words(rest)) >= 3 else query))
+
+
+def named_rows(query, content):
+    """How many different row labels of a table the question names."""
+    asked, found = set(words(query)), set()
+    for line in content.split("\n"):
+        if " | " in line:
+            for cell in line.split(" | ")[:2]:
+                label = tuple(words(re.sub(r"\([^)]*\)|[*\u2020\u2021]", " ", cell)))
+                if label and set(label) <= asked and not all(w.isdigit() for w in label):
+                    found.add(label)
+    return len(found)
+
+
+def whole(slices, numbers):
+    return {n: set(range(len(units(slices[n]["content"])))) for n in numbers}
+
+
+def focus(query, role, slices, order):
+    """Return (id, text) for the first outline entry. It never cuts a table or the best section."""
+    if not slices:
+        return None
+    releases = release_focus(query, slices)
+    if releases:
+        return focus_entry(slices, releases, bare=True)
+    rows = row_focus(query, slices, order)
+    if rows:
+        return focus_entry(slices, rows)
+    if sum(len(x["content"]) for x in slices) <= 3500:             # a short page comes back whole
+        return focus_entry(slices, whole(slices, range(len(slices))))
+    named = {n: named_rows(query, slices[n]["content"]) for n in order if " | " in slices[n]["content"]}
+    if named and max(named.values()) > 0:     # one complete table: other tables repeat labels with other figures
+        return focus_entry(slices, whole(slices, [max(named, key=named.get)]))
+    court = bool(CASE.search(query))
+    chosen = {0: set(range(min(4, len(units(slices[0]["content"])))))} if court else whole(slices, order[:1])
+    topic, hints = topic_words(query), set(words(role_hint(role)))
+    pairs = set(zip(words(query), words(query)[1:])) if court else set()
+    facts = [answer for asked, answer in FACTS if asked.search(query)]
+    every = [(n, i, u) for n, x in enumerate(slices) if x["kind"] != "table"
+             for i, u in enumerate(units(x["content"]))]
+    toks = [set(words(u)) for _, _, u in every]
+    idf = {w: math.log(1 + len(every) / (1 + sum(w in t for t in toks))) for w in topic | hints}
+
+    def cover(wanted, have):
+        total = sum(idf[w] for w in wanted)
+        return sum(idf[w] for w in wanted & have) / total if total else 0.0
+
+    scored = []
+    for (n, i, u), have in zip(every, toks):
+        score, weight = cover(topic, have) + 1.2 * cover(hints, have), 1.0
+        if STATES.search(u):
+            weight *= 1.2
+        if re.search(r"\d", u):
+            weight *= 1.1
+        if hints and AMOUNT.search(u):
+            weight *= 1.6
+        if pairs:
+            seq = words(u)
+            score += 0.25 * len(pairs & set(zip(seq, seq[1:])))
+        if court and HOLDING.search(u):
+            score, weight = score + 0.45, weight * 1.5
+        hit = sum(bool(f.search(u)) for f in facts)
+        if hit:
+            score, weight = score + 0.6 * hit / len(facts), weight * 1.4
+        scored.append((score * weight * min(1.0, len(u) / 60), n, i))
+    best = max((x[0] for x in scored), default=0)
+    limit = len(render(slices, chosen)) + 4 * (1300 if court else 600 if hints else 400)
+    for score, n, i in sorted(scored, key=lambda x: (-x[0], x[1], x[2]))[:60]:
+        if best <= 0 or score < (0.3 if court else 0.45) * best:
+            break
+        total = len(units(slices[n]["content"]))
+        trial = {k: set(v) for k, v in chosen.items()}
+        trial.setdefault(n, set()).update(x for x in (i - 1, i, i + 1) if 0 <= x < total)
+        if len(render(slices, trial)) <= limit:
+            chosen = trial
+    return focus_entry(slices, chosen)
+
+
+DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b|\b(January|February|March|April|May|June|July|August|September|October|"
+                  r"November|December) (\d{1,2}),? (20\d\d)\b")
+FIRST_RELEASE = re.compile(r"(?<![\d.])(?:go1\.\d+(?!\.?\d)|\d+\.\d+\.0(?![\d.\-]))")
+
+
+def dated(text):
+    m = DATE.search(text)
+    if not m:
+        return None
+    if m[1]:
+        return iso_date(m[1])
+    try:
+        return datetime.strptime(f"{m[2]} {m[3]} {m[4]}", "%B %d %Y").date().isoformat()
+    except ValueError:
+        return None
+
+
+STATISTIC = re.compile(r"\b(medals?|census|population)\b", re.I)
+
+
+def row_focus(query, slices, order):
+    """Lines of the heading rows and of the rows that the question names."""
+    if not STATISTIC.search(query):
+        return None
+    chosen = {}
+    for n in order:
+        lines = units(slices[n]["content"])
+        rows = [i for i, x in enumerate(lines) if " | " in x and named_rows(query, x)]
+        if rows:
+            first = next(i for i, x in enumerate(lines) if " | " in x)
+            chosen[n] = {first, first + 1, *rows[:6]} & set(range(len(lines)))
+            if len(chosen) == 2:
+                break
+    return chosen or None
+
+
+def release_focus(query, slices):
+    """The dated x.y.0 lines, newest first, up to the date the question asks about."""
+    if not re.search(r"\breleas", query, re.I):
+        return None
+    until = dated(query) or "9999"
+    found = {}
+    for n, x in enumerate(slices):
+        for i, line in enumerate(units(x["content"])):
+            when, version = dated(line), FIRST_RELEASE.search(line)
+            if when and version and when <= until:
+                found.setdefault(version[0], (when, n, i))
+    if len(found) < 3:
+        return None
+    chosen = {}
+    for when, n, i in sorted(found.values(), reverse=True)[:12]:
+        chosen.setdefault(n, set()).add(i)
+    return chosen
+
+
+def focus_entry(slices, chosen, bare=False):
+    parts = []
+    for n in sorted(chosen):
+        runs = []
+        for i in sorted(chosen[n]):
+            if runs and i == runs[-1][1] + 1:
+                runs[-1][1] = i
+            else:
+                runs.append([i, i])
+        parts.append(f"{slices[n]['slice_id']}." + ",".join(f"{a}_{b}" for a, b in runs))
+    return ("r:" if bare else "f:") + "+".join(parts), render(slices, chosen, bare)
+
+
+def render(slices, chosen, bare=False):
+    out = []
+    for n in sorted(chosen):
+        lines = units(slices[n]["content"])
+        body = "\n".join(lines[i] for i in sorted(chosen[n]) if i < len(lines))
+        body = re.sub(r"\[([^\]\n]*)\]\(#[^)\s]*\)|\[edit\]", r"\1", body)
+        title = re.sub(r"^\(part \d+/\d+\) ", "", slices[n]["title"])
+        out.append(body if bare or body.startswith(title) else f"## {title}\n{body}")
+    return "\n\n".join(out)
+
+
+def focused_text(slice_id, slices):
+    """The text behind a focus id, or None when the page no longer has those parts."""
+    index = {x["slice_id"]: n for n, x in enumerate(slices)}
+    chosen = {}
+    for part in slice_id[2:].split("+"):
+        m = re.fullmatch(r"(s\d+)\.(\d+_\d+(?:,\d+_\d+)*)", part)
+        if not m or m[1] not in index:
+            return None
+        for run in m[2].split(","):
+            a, b = map(int, run.split("_"))
+            chosen.setdefault(index[m[1]], set()).update(range(a, min(b, a + 500) + 1))
+    return render(slices, chosen, slice_id.startswith("r:"))
+
+
+# The contract allows six warning codes and four error codes, and nothing else.
+WARNING_CODES = {"login_required": "login_required", "not_found": "not_found", "replaced_page": "outdated", "empty_page": "partial",
+                 "hidden_instructions_removed": "injection", "planted_instructions_removed": "injection",
+                 "suspicious_text": "injection"}
+ERROR_CODES = {"bad_request": ("unsupported", 400), "unsupported": ("unsupported", 400),
+               "blocked": ("blocked", 403), "not_found": ("not_found", 404)}
+LOGIN_WARNING = "login_required: this page needs a sign-in. Its content was not seen."
+
+
+def as_warnings(warnings):
+    """Turn "name: detail" notes into {code, detail} objects, one per code."""
+    out = {}
+    for w in warnings:
+        name, _, detail = w.partition(": ")
+        code = WARNING_CODES.get(name, "other")
+        out[code] = f"{out[code]} {detail}" if code in out else detail
+    return [{"code": c, "detail": d[:300]} for c, d in out.items()]
+
+
+def access_warning(e):
+    """A locked or missing page is an answer about the page, not a failure of the engine."""
+    if e.code == "blocked" and "login" in e.message:
+        return LOGIN_WARNING
+    if e.code == "not_found":
+        return "not_found: the page does not exist."
+    return None
+
+
+def inspect(url, query, account=None, role=None):
+    try:
+        page = load_page(url, account)
+    except EngineError as e:
+        note = access_warning(e)
+        if not note:
+            raise
+        return {"outline": [], "warnings": as_warnings([note])}
     scores = section_scores(query or "", page.get("title", ""), page["slices"])
     if scores and re.search(r"\b(born|birth|founded|year|what is|who)\b", query or "", re.I):
         scores[0] += 2.0
@@ -954,17 +1342,35 @@ def inspect(url, query, account=None):
             title = f"{title} :: {hit}"
         outline.append({"slice_id": s["slice_id"], "kind": s["kind"], "title": title,
                         "tokens": max(1, len(s["content"]) // 4)})
-    return {"outline": outline, "warnings": codes(page["warnings"])}
+    best = focus(query or "", role, page["slices"], order)
+    if best:
+        if row_focus(query or "", page["slices"], order):
+            outline = []
+        outline.insert(0, {"slice_id": best[0], "kind": "section", "title": "Best passages for this question",
+                           "tokens": max(1, len(best[1]) // 4)})
+    return {"outline": outline, "warnings": as_warnings(page["warnings"])}
 
 
 def open_slice(url, slice_id, account=None):
-    page = load_page(url, account)
-    for s in page["slices"]:
-        if s["slice_id"] == slice_id:
-            return {"slice_id": slice_id, "kind": s["kind"], "content": s["content"],
-                    "date": page["date"], "warnings": codes(page["warnings"])}
+    empty = {"slice_id": slice_id, "kind": "section", "content": "", "date": None}
+    try:
+        page = load_page(url, account)
+    except EngineError as e:
+        note = access_warning(e)
+        if not note:
+            raise
+        return {**empty, "warnings": as_warnings([note])}
+    if slice_id.startswith(("f:", "r:")):
+        text = focused_text(slice_id, page["slices"])
+        if text is not None:
+            return {"slice_id": slice_id, "kind": "section", "content": text, "date": page["date"],
+                    "warnings": as_warnings(page["warnings"])}
+    for x in page["slices"]:
+        if x["slice_id"] == slice_id:
+            return {"slice_id": slice_id, "kind": x["kind"], "content": x["content"],
+                    "date": page["date"], "warnings": as_warnings(page["warnings"])}
     if any(w.startswith("login_required") for w in page["warnings"]):
-        raise EngineError("blocked", "This page needs a login.")
+        return {**empty, "warnings": as_warnings(page["warnings"])}
     raise EngineError("not_found", "No such slice.")
 
 
@@ -983,26 +1389,29 @@ def shape(v):
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        started, body = time.time(), {}
+        started, body, status = time.time(), {}, 200
         try:
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(min(length, 100_000)) or b"{}")
             if self.path == "/find":
                 out = find(str(body["query"]), body.get("role"), body.get("freshness"), body.get("source"))
             elif self.path == "/inspect":
-                out = inspect(str(body["url"]), body.get("query"), body.get("account"))
+                out = inspect(str(body["url"]), body.get("query"), body.get("account"), body.get("role"))
             elif self.path == "/open":
                 out = open_slice(str(body["url"]), str(body["slice_id"]), body.get("account"))
             else:
                 raise EngineError("not_found", "Unknown path.")
         except EngineError as e:
-            out = {"error": {"code": e.code, "message": e.message}}
+            code, status = ERROR_CODES.get(e.code, ("internal", 500))
+            out = {"error": {"code": code, "message": e.message}}
         except (KeyError, ValueError, TypeError, AttributeError) as e:
-            out = {"error": {"code": "bad_request", "message": f"{type(e).__name__}: {e}"}}
+            status = 400
+            out = {"error": {"code": "unsupported", "message": f"{type(e).__name__}: {e}"}}
         except Exception as e:
+            status = 500
             out = {"error": {"code": "internal", "message": type(e).__name__}}
         data = json.dumps(out).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
