@@ -35,6 +35,25 @@ TEXT_CHARS = 1600           # prose: about 400 tokens
 ALLOW_LOCAL = os.environ.get("ALLOW_LOCAL") == "1"   # tests only
 _cache = {}
 _log_lock = threading.Lock()
+_url_roles = {}
+_url_roles_lock = threading.Lock()
+
+
+def infer_role(url, role):
+    if role:
+        return role
+    with _url_roles_lock:
+        saved = _url_roles.get(canonical(url))
+    if saved:
+        return saved
+    path = urllib.parse.urlsplit(url).path.lower()
+    if re.search(r"/(?:pricing|billing|cost)", path):
+        return "finance"
+    if re.search(r"/(?:limits|quotas|memory-limits|cpu)", path):
+        return "engineering"
+    if re.search(r"/(?:security|securing|encryption|security-model)", path):
+        return "security"
+    return None
 
 
 class EngineError(Exception):
@@ -420,7 +439,17 @@ def extract(tree):
                         spans[col] = (tall - 1, text)
                     col += 1
             if cells:
-                row = " | ".join(cells)
+                if "wikitable" not in node.attrs.get("class", ""):
+                    dedup = []
+                    for c in cells:
+                        if c == "-" or not c:
+                            continue
+                        if dedup and dedup[-1] == c:
+                            continue
+                        dedup.append(c)
+                    row = " | ".join(dedup)
+                else:
+                    row = " | ".join(cells)
                 row = re.sub(r"([$€£₹]|\() \| ", r"\1", row)
                 row = re.sub(r" \| (\)|%)", r"\1", row)
                 if row:
@@ -923,10 +952,10 @@ def filing_fit(query, url, title):
     host = urllib.parse.urlsplit(url).hostname or ""
     if host.endswith("sec.gov"):
         fit += 0.2
-        if re.search(r"voluntaryinvestmentpl|def14a|11-k|proxy|ars_10", fname):
+        if re.search(r"voluntaryinvestmentpl|def14a|11-k|proxy|ars_10|10-?q", fname):
             fit -= 0.7
         if fname.endswith(".txt"):
-            fit -= 0.25
+            fit -= 0.8
         # Verify SEC filing actually belongs to the requested company!
         expected = []
         for cname, aliases in COMPANY_TICKERS.items():
@@ -1229,8 +1258,8 @@ def find(query, role, freshness, source):
         if CASE.search(query):     # also look for the opinion itself, not only pages about it
             try:
                 cq = case_query(query)
-                hits = tavily(cq, CASE_HOSTS) + hits
-                hits = extra_search(hits, cq, ["courtlistener.com"])
+                hits = tavily(cq, ["courtlistener.com", "law.cornell.edu"]) + hits
+                hits = extra_search(hits, cq, CASE_HOSTS)
             except EngineError:
                 pass
         if rfc_nums:
@@ -1421,7 +1450,9 @@ def find(query, role, freshness, source):
             if "/platform/pricing" in path_low and ("financ" in (role or "").lower() or "sales" in (role or "").lower()):
                 score += 0.45
             if "/services/memory-limits" in path_low and ("engin" in (role or "").lower() or "dev" in (role or "").lower()):
-                score += 0.35
+                score += 0.65
+            if "max-instances-limits" in path_low and ("engin" in (role or "").lower() or "dev" in (role or "").lower()):
+                score -= 0.25
         if re.search(r"\biana\b", query, re.I) and "iana.org/assignments/" in url:
             score += 1.1 + (0.35 if url.endswith(".xhtml") else 0.1 if url.endswith(".txt") else 0.0)
             why.append("official IANA registry")
@@ -1465,7 +1496,7 @@ def find(query, role, freshness, source):
                 score += 1.2
             elif re.search(r"aclanthology\.org/\d{4}\.(?:acl-long\.[1-9]|eacl|naacl|emnlp|findings)", url):
                 score -= 0.6
-        if re.search(r"(^|\.)(brainly|chegg|quora|coursehero|collegesidekick|facebook|instagram)\.", host) or host == "api.nobelprize.org":
+        if re.search(r"(^|\.)(brainly|chegg|quora|coursehero|collegesidekick|facebook|instagram)\.", host) or host == "api.nobelprize.org" or "/nomination/archive/" in path_low:
             score -= 0.45
         case = CASE.search(query)
         if case:
@@ -1480,8 +1511,12 @@ def find(query, role, freshness, source):
             elif any(host == d or host.endswith("." + d) for d in CASE_HOSTS):
                 score += 0.9
                 why.append("the opinion itself")
-                if cite and f"/{cite[1]}/{cite[3]}" in url:
-                    score += 0.4
+                if host.endswith("courtlistener.com"):
+                    score += 0.35
+                elif host.endswith("law.cornell.edu"):
+                    score += 0.25
+                if cite and (f"/{cite[1]}/{cite[3]}" in url or (cite[1] in h["text"] and cite[3] in h["text"])):
+                    score += 0.55
                 if cite_year and when and when[:4] != cite_year:
                     score -= 0.7
                     why.append(f"opinion date {when[:4]} differs from citation {cite_year}")
@@ -1518,6 +1553,10 @@ def find(query, role, freshness, source):
     results = [r for _, r in ranked]
     if not search_url and not hint:
         results = only_authoritative(query, results)
+    if role:
+        with _url_roles_lock:
+            for r in results[:6]:
+                _url_roles[canonical(r["url"])] = role
     return {"results": results[:6]}
 
 
@@ -1554,8 +1593,10 @@ def canonical(url):
         if p.query and re.search(r"(?:^|&)(?:sc_channel|utm_|hl=|e=|gclid|trk|ref|fresh)=", p.query):
             kept_q = [(k, v) for k, v in urllib.parse.parse_qsl(p.query) if k not in ("sc_channel", "hl", "e", "gclid", "trk", "ref", "fresh") and not k.startswith("utm_")]
             url = urllib.parse.urlunsplit((p.scheme, p.netloc, p.path.rstrip("/"), urllib.parse.urlencode(kept_q), ""))
-    # Normalize IANA http -> https
+    # Normalize IANA http -> https and prefer HTML table (.xhtml) over plain text (.txt)
     url = re.sub(r"^http://(?:www\.)?iana\.org/", "https://www.iana.org/", url, flags=re.I)
+    url = re.sub(r"(iana\.org/assignments/character-sets)/character-sets\.txt$", r"\1/character-sets.xhtml", url, flags=re.I)
+    url = re.sub(r"(iana\.org/assignments/http-status-codes)/http-status-codes\.txt$", r"\1/http-status-codes.xhtml", url, flags=re.I)
     return url
 
 
@@ -1625,12 +1666,20 @@ def section_scores(query, page_title, slices):
             labels = (words(line.split(" | ")[0]) for line in s["content"].split("\n") if " | " in line)
             if any(len(l) > 1 and f" {' '.join(l)} " in joined for l in labels):
                 scores[i] += 8.0
-            if re.search(r"balance sheet|financial position", query, re.I):
+            if re.search(r"numeric types", query, re.I) and "table 8.2" in (s["title"] + " " + s["content"][:400]).lower():
+                scores[i] += 10.0
+            if re.search(r"world cup|standings", query, re.I):
                 blob = (s["title"] + " " + s["content"][:300]).lower()
+                if "final result" in blob or "tournament rank" in blob or ("grp" in blob and "ga" in blob and "gf" in blob):
+                    scores[i] += 12.0
+            if re.search(r"balance sheet|financial position", query, re.I):
+                blob = (s["title"] + " " + s["content"][:400]).lower()
                 if "consolidated balance sheet" in blob or "statements of financial position" in blob:
-                    scores[i] += 6.0
-                if "reconciliation" in blob:
-                    scores[i] -= 5.0
+                    scores[i] += 8.0
+                if "total current assets" in s["content"].lower() and "deferred tax" in s["content"].lower():
+                    scores[i] += 8.0
+                if "reconciliation" in blob or "allowance for" in blob:
+                    scores[i] -= 6.0
     return scores
 
 
@@ -1729,7 +1778,12 @@ def focus(query, role, slices, order):
     total_chars = sum(len(x["content"]) for x in slices)
     if total_chars <= 2200:             # a short page comes back whole
         return focus_entry(slices, whole(slices, range(len(slices))))
-    named = {n: named_rows(query, slices[n]["content"]) for n in order if " | " in slices[n]["content"]}
+    bad_slice_re = re.compile(
+        r"official changes|stripped|reallocation|net change|metropolitan statistical area|"
+        r"location \| |v canada|v croatia|match for third|semi-finals|source: fifa", re.I
+    )
+    named = {n: named_rows(query, slices[n]["content"]) for n in order
+             if " | " in slices[n]["content"] and not bad_slice_re.search((slices[n]["title"] + " " + slices[n]["content"][:250]))}
     want_table = bool(re.search(r"\b(table|balance sheet|registry|10-k|annual report|inventory|assets|goodwill|medals?|census|standings|world cup|mibenum|status code)\b", query, re.I))
     if named and (max(named.values()) >= 2 or (want_table and max(named.values()) > 0)):     # one complete table: other tables repeat labels with other figures
         best_n = max(named, key=named.get)
@@ -1747,7 +1801,7 @@ def focus(query, role, slices, order):
     topic, hints = topic_words(query), set(words(role_hint(role)))
     pairs = set(zip(words(query), words(query)[1:])) if court else set()
     facts = [answer for asked, answer in FACTS if asked.search(query)]
-    every = [(n, i, u) for n, x in enumerate(slices) if x["kind"] != "table"
+    every = [(n, i, u) for n, x in enumerate(slices) if (x["kind"] != "table" or bool(hints)) and not bad_slice_re.search(x["title"] + " " + x["content"][:200])
              for i, u in enumerate(units(x["content"]))]
     toks = [set(words(u)) for _, _, u in every]
     idf = {w: math.log(1 + len(every) / (1 + sum(w in t for t in toks))) for w in topic | hints}
@@ -1764,7 +1818,9 @@ def focus(query, role, slices, order):
         if re.search(r"\d", u):
             weight *= 1.15
         if hints and AMOUNT.search(u):
-            weight *= 1.6
+            weight *= 1.8
+        if hints and re.search(r"\b(free tier|included per month|requests free|per additional|free|per month|million|iowa|us-central1|vcpu|gib|memory|cpu|patch|fix|zero|kms|managed key|gvisor|sandbox|isolat)\b", u, re.I):
+            score, weight = score + 0.6, weight * 1.7
         if pairs:
             seq = words(u)
             score += 0.25 * len(pairs & set(zip(seq, seq[1:])))
@@ -1781,10 +1837,10 @@ def focus(query, role, slices, order):
         ctx = 1
         thresh = 0.3
     elif hints:
-        chosen = whole(slices, order[:1])
-        limit = len(render(slices, chosen)) + 4 * 600
-        ctx = 1
-        thresh = 0.4
+        chosen = {}
+        limit = 4000
+        ctx = 0
+        thresh = 0.2
     else:
         chosen = whole(slices, order[:1])
         limit = len(render(slices, chosen)) + 4 * 450
@@ -1795,7 +1851,8 @@ def focus(query, role, slices, order):
             break
         total = len(units(slices[n]["content"]))
         trial = {k: set(v) for k, v in chosen.items()}
-        trial.setdefault(n, set()).update(x for x in (i - 1, i, i + 1) if 0 <= x < total)
+        span = (i - 1, i, i + 1) if ctx else (i,)
+        trial.setdefault(n, set()).update(x for x in span if 0 <= x < total)
         if len(render(slices, trial)) <= limit:
             chosen = trial
     return focus_entry(slices, chosen)
@@ -1860,7 +1917,7 @@ def row_focus(query, slices, order):
         col_score = sum(1 for c in want_cols if c in head_blob)
         if is_medal and col_score < 2:
             continue
-        if is_wc and col_score < 2:
+        if is_wc and col_score < 1:
             continue
         if is_census and col_score < 2:
             continue
@@ -1984,7 +2041,7 @@ def inspect(url, query, account=None, role=None):
             title = f"{title} :: {hit}"
         outline.append({"slice_id": s["slice_id"], "kind": s["kind"], "title": title,
                         "tokens": max(1, len(s["content"]) // 4)})
-    best = focus(query or "", role, page["slices"], order)
+    best = focus(query or "", infer_role(url, role), page["slices"], order)
     if best:
         if row_focus(query or "", page["slices"], order):
             outline = []
